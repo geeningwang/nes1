@@ -175,6 +175,7 @@ static uint8 opcode_at(unsigned pc)
 {
 	if (pc < 0x2000) return RAM ? RAM[pc & 0x7FF] : 0xFF;
 	if (pc >= 0x8000) { uint8* pg = Page[pc >> 11]; return pg ? pg[pc] : 0xFF; }
+	if (pc >= 0x6000) return ARead[pc](pc);   // cartridge work RAM (disabled RAM reads as the data bus); code can run from it
 	return 0xFF;
 }
 

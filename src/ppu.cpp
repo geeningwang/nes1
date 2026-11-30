@@ -755,6 +755,9 @@ bool ppu_2c02::nmi_enabled()
 unsigned char ppu_2c02::cpu_read(unsigned short addr)
 {
 	addr = 0x2000 + (addr & 0x0007);
+	// FCEUX latches the address of a $2007 read before it draws the pending part of the line; the catch-up can still
+	// advance V (coarse X), and the access then steps that advanced V (spec O-44).
+	const unsigned short read_addr = v & 0x3FFF;
 	sync_from_cpu();   // the picture up to this point is drawn before the register is read
 
 	switch (addr)
@@ -770,13 +773,13 @@ unsigned char ppu_2c02::cpu_read(unsigned short addr)
 	case 0x2007:  // PPUDATA
 	{
 		unsigned char result = data_buf;
-		if ((v & 0x3FFF) >= 0x3F00) {
+		if (read_addr >= 0x3F00) {
 			// Palette reads are not buffered and leave the I/O latch alone; the buffer is loaded from the
 			// nametable underneath the palette, and greyscale masks the value read (spec O-42).
-			result = ppu_mem_read(v) & ((reg_mask & 1) ? 0x30 : 0xFF);
-			data_buf = ppu_mem_read((unsigned short)((v & 0x3FFF) - 0x1000));
+			result = ppu_mem_read(read_addr) & ((reg_mask & 1) ? 0x30 : 0xFF);
+			data_buf = ppu_mem_read((unsigned short)(read_addr - 0x1000));
 		} else {
-			data_buf = ppu_mem_read(v);
+			data_buf = ppu_mem_read(read_addr);
 			io_latch = result;
 		}
 		if ((reg_mask & 0x18) && vis_scanline)
