@@ -168,6 +168,18 @@ typedef struct nrt_call_bus {
     void    (*ram_write)(void *ctx, uint16_t addr);            /* a write of CPU RAM, addr $000-$7FF */
 } nrt_call_bus;
 void nrt_call_bus_set(nrt_machine *m, const nrt_call_bus *bus);   /* NULL ends call mode (the bus must outlive it) */
+
+/* Bus watch (nesrecomp1's recording): the architectural accesses of the running program, observed without changing
+ * anything. io: reads and writes of $2000-$401F (kind 0 read, 1 write; the PPU registers as $2000-$2007; aux of a $4014
+ * write is the FNV-1a hash of the RAM page copied). ram: reads and writes of CPU RAM ($000-$7FF). Dummy accesses and the
+ * 256 reads of an OAM DMA are not reported. */
+typedef struct nrt_bus_watch {
+    void *ctx;
+    void (*io)(void *ctx, uint8_t kind, uint16_t addr, uint8_t value, uint32_t aux);
+    void (*ram)(void *ctx, uint8_t kind, uint16_t addr);
+} nrt_bus_watch;
+void nrt_set_bus_watch(nrt_machine *m, const nrt_bus_watch *watch);   /* NULL: no watch */
+uint32_t nrt_nmi_count(const nrt_machine *m);                          /* NMIs taken since power-on */
 nrt_cpu_regs *nrt_cpu(nrt_machine *m);                             /* registers, flags and the RAM pointer */
 int nrt_cpu_step(nrt_machine *m);                                  /* one instruction at rpc; 0 for an undefined opcode */
 void nrt_get_prg_view(const nrt_machine *m, uint8_t out[0x8000]);   /* CPU $8000-$FFFF as mapped right now */

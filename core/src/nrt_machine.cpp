@@ -274,6 +274,8 @@ void nrt_debug_set_pc(nrt_machine *m, uint16_t pc)
 }
 
 void nrt_call_bus_set(nrt_machine *m, const nrt_call_bus *bus) { m->cpu.cb = bus; }
+void nrt_set_bus_watch(nrt_machine *m, const nrt_bus_watch *watch) { m->cpu.bw = watch; }
+uint32_t nrt_nmi_count(const nrt_machine *m) { return m->cpu.nmi_count; }
 nrt_cpu_regs *nrt_cpu(nrt_machine *m) { return &m->cpu; }
 int nrt_cpu_step(nrt_machine *m) { return m->cpu.step() ? 1 : 0; }
 

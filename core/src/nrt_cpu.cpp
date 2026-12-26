@@ -352,6 +352,10 @@ uint8_t Cpu::mem_read(uint16_t addr)
 	else                                     // $4000-$4014, $4018-$5FFF: nothing drives the bus
 		v = data_bus;
 	data_bus = v;
+	if (bw && !quiet) {
+		if (addr < 0x2000) bw->ram(bw->ctx, 0, (uint16_t)(addr & 0x7FF));
+		else if (addr < 0x4020) bw->io(bw->ctx, 0, addr < 0x4000 ? (uint16_t)(0x2000 | (addr & 7)) : addr, v, 0);
+	}
 	return v;
 }
 
@@ -367,7 +371,16 @@ void Cpu::mem_write(uint16_t addr, uint8_t val)
 	if (addr < 0x2000)                       // CPU RAM: $0000-$07FF, mirrored at $0800-$1FFF
 	{
 		ram[addr & 0x07FF] = val;
+		if (bw && !quiet) bw->ram(bw->ctx, 1, (uint16_t)(addr & 0x7FF));
 		return;
+	}
+	if (bw && !quiet && addr < 0x4020) {     // the watch sees the write before it takes effect
+		uint32_t aux = 0;
+		if (addr == 0x4014) {
+			aux = 0x811C9DC5u;
+			for (int i = 0; i < 256; ++i) aux = (aux ^ ram[((val & 7) << 8) + i]) * 0x01000193u;
+		}
+		bw->io(bw->ctx, 1, addr < 0x4000 ? (uint16_t)(0x2000 | (addr & 7)) : addr, val, aux);
 	}
 	if (addr <= 0x3FFF)                      // PPU registers: $2000-$2007 mirrored throughout $2000-$3FFF
 	{
@@ -381,6 +394,7 @@ void Cpu::mem_write(uint16_t addr, uint8_t val)
 		// The 256 bytes are read through the CPU bus (any page, side effects included) and written to $2004 one
 		// by one (spec O-33).
 		data_bus = prev_bus;   // the bus still holds the previous value while the write handler runs
+		++quiet;               // the 256 reads are not program accesses
 		for (unsigned int i = 0; i < 256; ++i)
 		{
 			++cycle;   // one cycle per access, so reads of PPU registers see the advancing time
@@ -389,6 +403,7 @@ void Cpu::mem_write(uint16_t addr, uint8_t val)
 			ppu->cpu_write(0x2004, b);
 			data_bus = b;
 		}
+		--quiet;
 		data_bus = val;
 		return;
 	}
@@ -496,15 +511,15 @@ bool Cpu::step()
 		break;
 	case ADDR_ZERO_PAGE:
 		op8 = OPERAND8;
-		temp = VAR_ZERO_PAGE(op8);
+		if (!store_only) temp = VAR_ZERO_PAGE(op8);   // a store reads nothing (zero page has no side effects; the bus watch must not see a read)
 		break;
 	case ADDR_ZERO_PAGE_X:
 		op8 = OPERAND8;
-		temp = VAR_ZERO_PAGE_X(op8);
+		if (!store_only) temp = VAR_ZERO_PAGE_X(op8);   // a store reads nothing (zero page has no side effects; the bus watch must not see a read)
 		break;
 	case ADDR_ZERO_PAGE_Y:
 		op8 = OPERAND8;
-		temp = VAR_ZERO_PAGE_Y(op8);
+		if (!store_only) temp = VAR_ZERO_PAGE_Y(op8);   // a store reads nothing (zero page has no side effects; the bus watch must not see a read)
 		break;
 	case ADDR_RELATIVE:
 		temp = OPERAND8;
@@ -521,9 +536,9 @@ bool Cpu::step()
 		const bool crossed = PAGE_CROSSED(op16, eff);
 		if (cb) {}                           // call mode: no dummy reads
 		else if (write_type)
-			mem_read((unsigned short)((eff & 0x00FF) | (op16 & 0xFF00)));
+			{ ++quiet; mem_read((unsigned short)((eff & 0x00FF) | (op16 & 0xFF00))); --quiet; }
 		else if (crossed)
-			mem_read((unsigned short)(eff ^ 0x0100));
+			{ ++quiet; mem_read((unsigned short)(eff ^ 0x0100)); --quiet; }
 		if (crossed)
 		{
 			instruction_cycles += page_crossed_extra_cycles;
@@ -544,9 +559,9 @@ bool Cpu::step()
 		const bool crossed = PAGE_CROSSED(ptr, eff);
 		if (cb) {}                           // call mode: no dummy reads
 		else if (write_type)
-			mem_read((unsigned short)((eff & 0x00FF) | (ptr & 0xFF00)));
+			{ ++quiet; mem_read((unsigned short)((eff & 0x00FF) | (ptr & 0xFF00))); --quiet; }
 		else if (crossed)
-			mem_read((unsigned short)(eff ^ 0x0100));
+			{ ++quiet; mem_read((unsigned short)(eff ^ 0x0100)); --quiet; }
 		if (crossed)
 		{
 			instruction_cycles += page_crossed_extra_cycles;
@@ -1118,23 +1133,23 @@ bool Cpu::step()
 			zp_wr((uint16_t)OPERAND_ADD_Y(op8), temp_out);
 			break;
 		case ADDR_ABSOLUTE:
-			if (rmw && !cb) mem_write(op16, rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) { ++quiet; mem_write(op16, rmw_orig); --quiet; }   // dummy write of the unmodified value
 			mem_write(op16, temp_out);
 			break;
 		case ADDR_ABSOLUTE_X:
-			if (rmw && !cb) mem_write(ADDRESS_ADD_X(op16), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) { ++quiet; mem_write(ADDRESS_ADD_X(op16), rmw_orig); --quiet; }   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_X(op16), temp_out);
 			break;
 		case ADDR_ABSOLUTE_Y:
-			if (rmw && !cb) mem_write(ADDRESS_ADD_Y(op16), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) { ++quiet; mem_write(ADDRESS_ADD_Y(op16), rmw_orig); --quiet; }   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_Y(op16), temp_out);
 			break;
 		case ADDR_INDIRECT_X:
-			if (rmw && !cb) mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) { ++quiet; mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), rmw_orig); --quiet; }   // dummy write of the unmodified value
 			mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), temp_out);
 			break;
 		case ADDR_INDIRECT_Y:
-			if (rmw && !cb) mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) { ++quiet; mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), rmw_orig); --quiet; }   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), temp_out);
 			break;
 		default:
@@ -1167,6 +1182,7 @@ bool Cpu::step()
 bool Cpu::nmi()
 {
 	if (jammed) return false;
+	++nmi_count;
 	STACK_PUSH_PC();
 	STACK_PUSH(rp & 0xEF);  // push P with B flag clear
 	SET_INTERRUPT(1);

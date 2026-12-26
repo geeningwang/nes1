@@ -325,9 +325,26 @@ struct Cpu : nrt_cpu_regs {
     void irq();
 
     const nrt_call_bus* cb;            // call mode (nrt_call_bus_set): host bus, no dummy accesses; zeroed with the machine
-    uint8_t zp_rd(uint16_t a) { if (cb) cb->ram_read(cb->ctx, a); return ram[a]; }
-    void    zp_wr(uint16_t a, uint8_t v) { ram[a] = v; if (cb) cb->ram_write(cb->ctx, a); }
-    uint8_t rd8t(uint16_t a) { if (cb && a < 0x2000) cb->ram_read(cb->ctx, (uint16_t)(a & 0x7FF)); return rd8(a); }
+    const nrt_bus_watch* bw;           // bus watch (nrt_set_bus_watch), or NULL
+    uint32_t quiet;                    // > 0 while a dummy access or an OAM DMA runs: not reported to the watch
+    uint32_t nmi_count;                // NMIs taken
+    uint8_t zp_rd(uint16_t a) {
+        if (cb) cb->ram_read(cb->ctx, a);
+        if (bw && !quiet) bw->ram(bw->ctx, 0, a);
+        return ram[a];
+    }
+    void    zp_wr(uint16_t a, uint8_t v) {
+        ram[a] = v;
+        if (cb) cb->ram_write(cb->ctx, a);
+        if (bw && !quiet) bw->ram(bw->ctx, 1, a);
+    }
+    uint8_t rd8t(uint16_t a) {
+        if (a < 0x2000) {
+            if (cb) cb->ram_read(cb->ctx, (uint16_t)(a & 0x7FF));
+            if (bw && !quiet) bw->ram(bw->ctx, 0, (uint16_t)(a & 0x7FF));
+        }
+        return rd8(a);
+    }
     uint8_t rd8(uint16_t a) const;      // side-effect free view of RAM / WRAM / PRG, 0 elsewhere
     uint16_t rd16(uint16_t a) const { return (uint16_t)(rd8(a) | (rd8((uint16_t)(a + 1)) << 8)); }
     uint8_t mem_read(uint16_t addr);

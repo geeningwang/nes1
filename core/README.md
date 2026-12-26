@@ -22,13 +22,17 @@ build/core/nes1-run <rom.nes> --dump OUT --frames N [--input FILE] [--digest] ..
 build/core/nes1-isolation-test
 ```
 
-Next (nesrecomp1 roadmap L3a): `nes1-run` gets the modes nesrecomp1 needs, replacing its Python machine:
+Modes of `nes1-run` for nesrecomp1 (roadmap L3a), replacing its Python machine; formats and rules in the comments of
+`tools/nes1_run.cpp`:
 
-| Mode | Output |
-|---|---|
-| `record` | call records (VEC2) of listed routines while a movie plays |
-| `trace` | the whole-program trace (TRC1): hardware accesses, RAM hash per frame |
-| `call` | batch replay of single routine calls from given states |
-| `nestest` | the CPU against the nestest log (exists: `--init-pc C000 --trace-frames 1`, checked by `tool/check_nestest.py`) |
+| Mode | Command | Output |
+|---|---|---|
+| `record` | `nes1-run record <rom> --input FILE --frames N --units FILE --out DIR` | call records (VEC2) of listed routines while a movie plays, and `record.json` |
+| `trace` | `nes1-run trace <rom> --input FILE --frames N --out trace.bin` | the whole-program trace (TRC1): hardware accesses, RAM hash at each NMI |
+| `call` | `nes1-run call <rom>` | a server replaying single routine calls on the CPU alone (binary protocol on stdin/stdout) |
+| nestest | `--init-pc C000 --trace-frames 1` | the CPU against the nestest log, checked by `tool/check_nestest.py` |
+
+They use two additions to the C API: `nrt_call_bus_set` (call mode: the host answers hardware accesses, no dummy accesses) and
+`nrt_set_bus_watch` (observes the program's architectural RAM and hardware accesses without changing anything).
 
 The Win32 program in `src/` (the original nes1) keeps its own code for now; it can move onto this core later.
