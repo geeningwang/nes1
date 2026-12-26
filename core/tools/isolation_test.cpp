@@ -47,6 +47,7 @@ struct Instance {
     nrt_machine* m = nullptr;
     uint64_t hash = 14695981039346656037ULL;
     int instructions = 0;
+    bool mask_power_kept = false;   // leave out what a power cycle keeps by design (spec O-41: fine X, the DMC DMA byte)
 
     static void count(void* ctx, nrt_machine*) { ++static_cast<Instance*>(ctx)->instructions; }
 
@@ -67,7 +68,12 @@ struct Instance {
         nrt_set_pads(m, pads);
         nrt_run_frame(m);
         nrt_state s;
+        memset(&s, 0, sizeof(s));       // the struct has padding: hash defined bytes only
         nrt_get_state(m, &s);
+        if (mask_power_kept) {
+            s.fine_x = 0;
+            s.apu_internal[24] = 0;     // APUX byte 24: the DMC buffer (doc/parity_spec.md 1.9)
+        }
         hash = mix(hash, &s, sizeof(s));
         hash = mix(hash, nrt_ram(m), 0x800);
         hash = mix(hash, nrt_nametable_ram(m), 0x800);
@@ -129,10 +135,12 @@ int main(int argc, char** argv)
         for (int f = 0; f < kFrames; ++f) a.step(pad_for(0, f));
         if (a.hash != solo[0]) return fail("re-initialised machine differs");
     }
-    {   // a power cycle returns to the power-on state while the cart stays loaded
+    {   // a power cycle returns to the power-on state while the cart stays loaded, except for what FCEUX keeps across
+        // a power cycle and the core reproduces (spec O-41: fine X and the DMC DMA byte), which is left out here
         Instance a, b;
         a.init(rom);
         b.init(rom);
+        a.mask_power_kept = b.mask_power_kept = true;
         for (int f = 0; f < 30; ++f) a.step(pad_for(1, f));
         nrt_power_cycle(a.m);
         a.hash = b.hash = 14695981039346656037ULL;
