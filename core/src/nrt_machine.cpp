@@ -273,6 +273,10 @@ void nrt_debug_set_pc(nrt_machine *m, uint16_t pc)
     m->cpu.data_bus = 0;
 }
 
+void nrt_call_bus_set(nrt_machine *m, const nrt_call_bus *bus) { m->cpu.cb = bus; }
+nrt_cpu_regs *nrt_cpu(nrt_machine *m) { return &m->cpu; }
+int nrt_cpu_step(nrt_machine *m) { return m->cpu.step() ? 1 : 0; }
+
 void nrt_get_state(const nrt_machine *m, nrt_state *s)
 {
     const nrt::Cpu &c = m->cpu;

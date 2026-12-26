@@ -154,6 +154,22 @@ void nrt_debug_set_pc(nrt_machine *m, uint16_t pc);
 
 /* Observation. */
 void nrt_get_state(const nrt_machine *m, nrt_state *out);
+
+/* Call mode (nesrecomp1's unit tests): the CPU alone runs one routine from a given state. Every bus access outside CPU
+ * RAM and PRG ROM goes to the host, and dummy accesses (the extra read of an indexed address, the first write of a
+ * read-modify-write) are skipped, so the host sees exactly the architectural accesses of the program. The PPU and APU
+ * of the machine are not involved. The host drives the CPU with nrt_cpu_step() and reads or sets registers and RAM
+ * through nrt_cpu(). */
+typedef struct nrt_call_bus {
+    void    *ctx;
+    uint8_t (*io_read)(void *ctx, uint16_t addr);              /* $2000-$7FFF */
+    void    (*io_write)(void *ctx, uint16_t addr, uint8_t v);  /* $2000-$FFFF */
+    void    (*ram_read)(void *ctx, uint16_t addr);             /* a data read of CPU RAM, addr $000-$7FF (stack included) */
+    void    (*ram_write)(void *ctx, uint16_t addr);            /* a write of CPU RAM, addr $000-$7FF */
+} nrt_call_bus;
+void nrt_call_bus_set(nrt_machine *m, const nrt_call_bus *bus);   /* NULL ends call mode (the bus must outlive it) */
+nrt_cpu_regs *nrt_cpu(nrt_machine *m);                             /* registers, flags and the RAM pointer */
+int nrt_cpu_step(nrt_machine *m);                                  /* one instruction at rpc; 0 for an undefined opcode */
 void nrt_get_prg_view(const nrt_machine *m, uint8_t out[0x8000]);   /* CPU $8000-$FFFF as mapped right now */
 void nrt_get_chr_view(const nrt_machine *m, uint8_t out[0x2000]);   /* PPU $0000-$1FFF as mapped right now */
 uint32_t nrt_prg_offset(const nrt_machine *m, uint16_t pc);         /* physical PRG offset behind CPU address pc (>= $8000) */

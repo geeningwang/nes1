@@ -164,7 +164,7 @@ bool load_rom(const char* path, RomInfo& rom, std::string& err)
 
 }  // namespace
 
-int main(int argc, char** argv)
+int main_dump(int argc, char** argv)
 {
     nesdump::Config cfg;
     std::string err;
@@ -319,4 +319,214 @@ int main(int argc, char** argv)
     printf("nrt dump done: %d frames, output in %s (generated %llu, interpreted %llu instructions)\n", cfg.frames,
            cfg.outdir.c_str(), (unsigned long long)stats.generated, (unsigned long long)stats.interpreted);
     return (prg_check && absent) ? 3 : 0;
+}
+
+// ---- call mode ---------------------------------------------------------------------------------------------------
+// `nes1-run call <rom>`: a server for nesrecomp1. It replays single routine calls on the CPU alone (nrt_call_bus) and
+// talks a small binary protocol on stdin/stdout (little endian). The host sends:
+//   'G' u16 nmi_pc, u16 nmi_wait_addr, u16 ret_addr, u32 max_steps, u8 allowed_opcodes[32], u8 code[8192], u8 entries[8192]
+//   'U' u16 id, u16 entry, u8 kind (0 call, 1 tail, 2 nmi), u8 body[8192], u8 spins[8192]       (bitmaps of addresses)
+//   'C' u16 unit id (0xFFFF: none), u8 regs[4] (A X Y, P with C Z V N), u8 flags (1 = trace), u8 ram[2048]
+//   'Q' quit
+// During a call the server sends 'R' u16 addr for a hardware read ($2000-$401F) and waits for u8 status (0 ok, 1 stop)
+// and u8 value; 'W' u16 addr, u8 value, u32 aux for a hardware write (aux: FNV-1a of the RAM page of a $4014 write);
+// 'T' u16 pc, u8 a, x, y, carry, in_nmi before each instruction when tracing. It ends with 'E' u8 status (0 ok,
+// 1 stopped), u16 exit_pc, u8 regs[4], u8 ram[2048], u32 n + u16 visited[n], u32 n + u16 first_read[n], u16 n + char[n]
+// (why it stopped). The rules are those of nesrecomp1's replay (vectors/fuzz.py): the routine starts with S=$F0 and a
+// return address of ret_addr-1 (an NMI frame for kind 2), it ends at ret_addr with S back at $F0, a tail unit ends when
+// control reaches another entry at call depth 0, the NMI is entered at an NMI wait loop (a spin of the unit) when
+// RAM[nmi_wait_addr] is nonzero, and it stops on: an address outside the code, a disallowed opcode, a hardware read
+// above $401F, a write above $401F, the host stopping a read, or max_steps.
+namespace callmode {
+
+struct Unit { uint16_t entry = 0; uint8_t kind = 0; std::vector<uint8_t> body, spins; };
+
+struct Server {
+    nrt_machine*  m = nullptr;
+    nrt_cpu_regs* c = nullptr;
+    std::vector<uint8_t> code, entries;
+    uint8_t  allowed[32] = {0};
+    uint16_t nmi_pc = 0, nmi_wait = 0, ret = 0x7FFF;
+    uint32_t max_steps = 120000;
+    std::map<uint16_t, Unit> units;
+    uint8_t  written[0x800], first_seen[0x800];
+    std::vector<uint16_t> first_read;
+    bool stop = false;
+    std::string why;
+};
+
+bool get(void* p, size_t n) { return fread(p, 1, n, stdin) == n; }
+void put(const void* p, size_t n) { fwrite(p, 1, n, stdout); }
+template <class T> void put_v(T v) { put(&v, sizeof(v)); }
+bool bit(const std::vector<uint8_t>& b, uint16_t a) { return !b.empty() && ((b[a >> 3] >> (a & 7)) & 1); }
+
+uint8_t io_read(void* ctx, uint16_t addr)
+{
+    Server& s = *static_cast<Server*>(ctx);
+    if (s.stop) return 0;
+    if (addr >= 0x4020) { char b[32]; snprintf(b, sizeof(b), "io read %04X", addr); s.stop = true; s.why = b; return 0; }
+    put_v<char>('R'); put_v<uint16_t>(addr); fflush(stdout);
+    uint8_t reply[2] = {1, 0};
+    if (!get(reply, 2) || reply[0]) { s.stop = true; if (s.why.empty()) s.why = "io read beyond recorded events"; return 0; }
+    return reply[1];
+}
+
+void io_write(void* ctx, uint16_t addr, uint8_t v)
+{
+    Server& s = *static_cast<Server*>(ctx);
+    if (s.stop) return;
+    if (addr >= 0x4020) { char b[32]; snprintf(b, sizeof(b), "io write %04X", addr); s.stop = true; s.why = b; return; }
+    const uint16_t canon = (addr >= 0x2000 && addr < 0x4000) ? (uint16_t)(0x2000 | (addr & 7)) : addr;
+    uint32_t aux = 0;
+    if (canon == 0x4014) {
+        aux = 0x811C9DC5u;
+        const uint8_t* page = s.c->ram_ptr + ((v & 7) << 8);
+        for (int i = 0; i < 256; ++i) aux = (aux ^ page[i]) * 0x01000193u;
+    }
+    put_v<char>('W'); put_v<uint16_t>(addr); put_v<uint8_t>(v); put_v<uint32_t>(aux);
+}
+
+void ram_read(void* ctx, uint16_t a)
+{
+    Server& s = *static_cast<Server*>(ctx);
+    if ((a < 0x100 || a >= 0x200) && !s.written[a] && !s.first_seen[a]) { s.first_seen[a] = 1; s.first_read.push_back(a); }
+}
+
+void ram_write(void* ctx, uint16_t a) { static_cast<Server*>(ctx)->written[a] = 1; }
+
+void push(Server& s, uint8_t v)
+{
+    s.c->ram_ptr[0x100 + s.c->rsp] = v;
+    s.written[0x100 + s.c->rsp] = 1;
+    s.c->rsp = (uint8_t)(s.c->rsp - 1);
+}
+
+void run_call(Server& s, const Unit* u, const uint8_t regs[4], bool trace, const uint8_t ram[2048])
+{
+    nrt_cpu_regs* c = s.c;
+    memcpy(c->ram_ptr, ram, 0x800);
+    memset(s.written, 0, sizeof(s.written));
+    memset(s.first_seen, 0, sizeof(s.first_seen));
+    s.first_read.clear();
+    s.stop = false;
+    s.why.clear();
+    c->ra = regs[0]; c->rx = regs[1]; c->ry = regs[2];
+    c->rp = (uint8_t)(0x20 | (regs[3] & 0xC3));     // C Z V N as given; I and D clear (as the Python CPU starts)
+    c->jammed = 0; c->nmi_state = 0;
+    c->rsp = 0xF0;
+    const uint8_t kind = u ? u->kind : 0;
+    if (kind == 2) { push(s, (uint8_t)(s.ret >> 8)); push(s, (uint8_t)s.ret); push(s, (uint8_t)((c->rp | 0x20) & 0xEF)); }
+    else { const uint16_t ra = (uint16_t)(s.ret - 1); push(s, (uint8_t)(ra >> 8)); push(s, (uint8_t)ra); }
+    const uint8_t end_sp = 0xF0;
+    c->rpc = u ? u->entry : 0;
+    std::set<uint16_t> visited;
+    bool in_nmi = false;
+    int depth = 0;
+    uint16_t exit_pc = 0;
+    uint32_t n = 0;
+    for (; n < s.max_steps; ++n) {
+        uint16_t pc = c->rpc;
+        if (pc == s.ret && c->rsp == end_sp) break;
+        if (u && !in_nmi) {
+            if (kind == 1 && depth == 0 && bit(s.entries, pc) && !bit(u->body, pc)) { exit_pc = pc; break; }
+            if (bit(u->spins, pc) && c->ram_ptr[s.nmi_wait] != 0) {
+                push(s, (uint8_t)(pc >> 8)); push(s, (uint8_t)pc); push(s, (uint8_t)((c->rp | 0x20) & 0xEF));
+                c->rp |= 0x04;
+                c->rpc = pc = s.nmi_pc;
+                in_nmi = true;
+            }
+        }
+        if (u && !bit(s.code, pc) && pc != s.ret) { s.stop = true; s.why = "control left the code"; break; }
+        if (!in_nmi) visited.insert(pc);
+        if (trace) {
+            put_v<char>('T'); put_v<uint16_t>(pc); put_v<uint8_t>(c->ra); put_v<uint8_t>(c->rx); put_v<uint8_t>(c->ry);
+            put_v<uint8_t>((uint8_t)(c->rp & 1)); put_v<uint8_t>(in_nmi ? 1 : 0);
+        }
+        const uint8_t op = nrt_x_peek(c, pc);
+        if (!((s.allowed[op >> 3] >> (op & 7)) & 1)) {
+            char b[48]; snprintf(b, sizeof(b), "unsupported opcode %02X at %04X", op, pc); s.stop = true; s.why = b; break;
+        }
+        if (!nrt_cpu_step(s.m)) { s.stop = true; s.why = "undefined opcode"; break; }
+        if (s.stop) break;
+        if (op == 0x40 && in_nmi) in_nmi = false;                 // RTI
+        else if (!in_nmi && op == 0x20) ++depth;                   // JSR
+        else if (!in_nmi && op == 0x60) --depth;                   // RTS
+    }
+    if (n >= s.max_steps && !s.stop) { s.stop = true; s.why = "timeout"; }
+    put_v<char>('E'); put_v<uint8_t>(s.stop ? 1 : 0); put_v<uint16_t>(exit_pc);
+    const uint8_t out[4] = { c->ra, c->rx, c->ry, (uint8_t)(c->rp & 0xC3) };
+    put(out, 4);
+    put(c->ram_ptr, 0x800);
+    put_v<uint32_t>((uint32_t)visited.size());
+    for (uint16_t a : visited) put_v<uint16_t>(a);
+    put_v<uint32_t>((uint32_t)s.first_read.size());
+    for (uint16_t a : s.first_read) put_v<uint16_t>(a);
+    put_v<uint16_t>((uint16_t)s.why.size());
+    put(s.why.data(), s.why.size());
+    fflush(stdout);
+}
+
+int serve(nrt_machine* m)
+{
+    Server s;
+    s.m = m;
+    s.c = nrt_cpu(m);
+    nrt_call_bus bus = { &s, io_read, io_write, ram_read, ram_write };
+    nrt_call_bus_set(m, &bus);
+    for (;;) {
+        char cmd;
+        if (!get(&cmd, 1) || cmd == 'Q') return 0;
+        if (cmd == 'G') {
+            uint8_t h[10];
+            if (!get(h, 10)) return 2;
+            s.nmi_pc = (uint16_t)(h[0] | h[1] << 8); s.nmi_wait = (uint16_t)(h[2] | h[3] << 8);
+            s.ret = (uint16_t)(h[4] | h[5] << 8); s.max_steps = (uint32_t)(h[6] | h[7] << 8 | h[8] << 16 | (uint32_t)h[9] << 24);
+            s.code.assign(8192, 0); s.entries.assign(8192, 0);
+            if (!get(s.allowed, 32) || !get(s.code.data(), 8192) || !get(s.entries.data(), 8192)) return 2;
+        } else if (cmd == 'U') {
+            uint8_t h[5];
+            if (!get(h, 5)) return 2;
+            Unit u;
+            u.entry = (uint16_t)(h[2] | h[3] << 8); u.kind = h[4];
+            u.body.assign(8192, 0); u.spins.assign(8192, 0);
+            if (!get(u.body.data(), 8192) || !get(u.spins.data(), 8192)) return 2;
+            s.units[(uint16_t)(h[0] | h[1] << 8)] = u;
+        } else if (cmd == 'C') {
+            uint8_t h[7];
+            std::vector<uint8_t> ram(0x800);
+            if (!get(h, 7) || !get(ram.data(), 0x800)) return 2;
+            const uint16_t id = (uint16_t)(h[0] | h[1] << 8);
+            auto it = s.units.find(id);
+            if (id != 0xFFFF && it == s.units.end()) { fprintf(stderr, "call mode: unknown unit %u\n", id); return 2; }
+            run_call(s, id == 0xFFFF ? nullptr : &it->second, h + 2, (h[6] & 1) != 0, ram.data());
+        } else {
+            fprintf(stderr, "call mode: unknown command %d\n", cmd);
+            return 2;
+        }
+    }
+}
+
+int main_call(int argc, char** argv)
+{
+    if (argc < 3) { fprintf(stderr, "usage: nes1-run call <rom.nes>   (binary protocol on stdin/stdout, see nes1_run.cpp)\n"); return 2; }
+    RomInfo rom;
+    std::string err;
+    if (!load_rom(argv[2], rom, err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 2; }
+    std::vector<uint8_t> frame(NRT_FRAME_BYTES, 0);
+    nrt_cart cart = { rom.prg.data(), (uint32_t)rom.prg.size(), rom.chr.empty() ? nullptr : rom.chr.data(),
+                      (uint32_t)rom.chr.size(), rom.vertical ? uint8_t(1) : uint8_t(0), (uint8_t)rom.mapper,
+                      rom.battery ? uint8_t(1) : uint8_t(0), nullptr };
+    std::vector<uint8_t> storage(nrt_machine_size() + nrt_machine_align());
+    uintptr_t p = ((uintptr_t)storage.data() + nrt_machine_align() - 1) & ~(uintptr_t)(nrt_machine_align() - 1);
+    nrt_machine* m = nrt_machine_init((void*)p, storage.size() - (size_t)(p - (uintptr_t)storage.data()), &cart, frame.data());
+    if (!m) { fprintf(stderr, "error: unsupported cart\n"); return 2; }
+    return serve(m);
+}
+
+}  // namespace callmode
+
+int main(int argc, char** argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "call") == 0) return callmode::main_call(argc, argv);
+    return main_dump(argc, argv);
 }

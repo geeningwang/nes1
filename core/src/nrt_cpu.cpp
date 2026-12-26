@@ -14,7 +14,7 @@ namespace nrt {
 	(rd16((uint16_t)(rpc + 1)))
 
 #define VAR_ZERO_PAGE(operand) \
-	(ram[(operand)])
+	(zp_rd((uint16_t)(operand)))
 
 #define OPERAND_ADD_X(operand) \
 	((operand + rx) & 0xff)
@@ -23,10 +23,10 @@ namespace nrt {
 	((operand + ry) & 0xff)
 
 #define VAR_ZERO_PAGE_X(operand) \
-	(ram[OPERAND_ADD_X(operand)])
+	(zp_rd((uint16_t)OPERAND_ADD_X(operand)))
 
 #define VAR_ZERO_PAGE_Y(operand) \
-	(ram[OPERAND_ADD_Y(operand)])
+	(zp_rd((uint16_t)OPERAND_ADD_Y(operand)))
 
 #define ADDRESS_ADD_X(address) \
 	((address + rx) & 0xffff)
@@ -35,10 +35,10 @@ namespace nrt {
 	((address + ry) & 0xffff)
 
 #define ADDRESS_ZERO_PAGE_WRAP(address) \
-	((address != 0xff) ? (ram[(address)] | (ram[(address) + 1] << 8)) : (ram[0xff] | (ram[0] << 8)))
+	((address != 0xff) ? (zp_rd((uint16_t)(address)) | (zp_rd((uint16_t)((address) + 1)) << 8)) : (zp_rd(0xff) | (zp_rd(0) << 8)))
 
 #define ADDRESS_INDIRECT_PAGE_WRAP(operand16) \
-	(((operand16 & 0xff) != 0xff) ? rd16((uint16_t)(operand16)) : (rd8((uint16_t)(operand16)) | (rd8((uint16_t)((operand16) & 0xff00)) << 8)))
+	(((operand16 & 0xff) != 0xff) ? (rd8t((uint16_t)(operand16)) | (rd8t((uint16_t)((operand16) + 1)) << 8)) : (rd8t((uint16_t)(operand16)) | (rd8t((uint16_t)((operand16) & 0xff00)) << 8)))
 
 #define SET_CARRY(r) \
 	if ((r) != 0) { rp |= 0x01; } else { rp &= 0xfe; }
@@ -74,13 +74,13 @@ namespace nrt {
 	(rp >> 7)
 
 #define STACK_PUSH(r) \
-	ram[0x100 + rsp] = (uint8_t)(r); \
+	zp_wr((uint16_t)(0x100 + rsp), (uint8_t)(r)); \
 	data_bus = ram[0x100 + rsp]; \
 	rsp--;
 
 #define STACK_POP(r) \
 	rsp ++; \
-	(r) = ram[0x100 + rsp]; \
+	(r) = zp_rd((uint16_t)(0x100 + rsp)); \
 	data_bus = ram[0x100 + rsp];
 
 #define STACK_PUSH_PC() \
@@ -311,6 +311,13 @@ void Cpu::power()
 uint8_t Cpu::mem_read(uint16_t addr)
 {
 	uint8_t v;
+	if (cb) {                                // call mode: RAM and PRG here, everything else on the host
+		if (addr < 0x2000) { cb->ram_read(cb->ctx, (uint16_t)(addr & 0x7FF)); v = ram[addr & 0x7FF]; }
+		else if (addr >= 0x8000) v = rd8(addr);
+		else v = cb->io_read(cb->ctx, addr);
+		data_bus = v;
+		return v;
+	}
 	if (addr < 0x2000)                       // CPU RAM, mirrored every 2 KB
 		v = ram[addr & 0x07FF];
 	else if (addr < 0x4000)                  // PPU registers, mirrored every 8 bytes
@@ -352,6 +359,11 @@ void Cpu::mem_write(uint16_t addr, uint8_t val)
 {
 	const uint8_t prev_bus = data_bus;
 	data_bus = val;
+	if (cb) {                                // call mode
+		if (addr < 0x2000) { ram[addr & 0x7FF] = val; cb->ram_write(cb->ctx, (uint16_t)(addr & 0x7FF)); }
+		else cb->io_write(cb->ctx, addr, val);
+		return;
+	}
 	if (addr < 0x2000)                       // CPU RAM: $0000-$07FF, mirrored at $0800-$1FFF
 	{
 		ram[addr & 0x07FF] = val;
@@ -507,7 +519,8 @@ bool Cpu::step()
 		op16 = OPERAND16;
 		const unsigned short eff = (addressing_mode == ADDR_ABSOLUTE_X) ? ADDRESS_ADD_X(op16) : ADDRESS_ADD_Y(op16);
 		const bool crossed = PAGE_CROSSED(op16, eff);
-		if (write_type)
+		if (cb) {}                           // call mode: no dummy reads
+		else if (write_type)
 			mem_read((unsigned short)((eff & 0x00FF) | (op16 & 0xFF00)));
 		else if (crossed)
 			mem_read((unsigned short)(eff ^ 0x0100));
@@ -529,7 +542,8 @@ bool Cpu::step()
 		const unsigned short ptr = ADDRESS_ZERO_PAGE_WRAP(op8);
 		const unsigned short eff = ADDRESS_ADD_Y(ptr);
 		const bool crossed = PAGE_CROSSED(ptr, eff);
-		if (write_type)
+		if (cb) {}                           // call mode: no dummy reads
+		else if (write_type)
 			mem_read((unsigned short)((eff & 0x00FF) | (ptr & 0xFF00)));
 		else if (crossed)
 			mem_read((unsigned short)(eff ^ 0x0100));
@@ -1095,32 +1109,32 @@ bool Cpu::step()
 			ra = temp_out;
 			break;
 		case ADDR_ZERO_PAGE:
-			VAR_ZERO_PAGE(op8) = temp_out;
+			zp_wr(op8, temp_out);
 			break;
 		case ADDR_ZERO_PAGE_X:
-			VAR_ZERO_PAGE_X(op8) = temp_out;
+			zp_wr((uint16_t)OPERAND_ADD_X(op8), temp_out);
 			break;
 		case ADDR_ZERO_PAGE_Y:
-			VAR_ZERO_PAGE_Y(op8) = temp_out;
+			zp_wr((uint16_t)OPERAND_ADD_Y(op8), temp_out);
 			break;
 		case ADDR_ABSOLUTE:
-			if (rmw) mem_write(op16, rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) mem_write(op16, rmw_orig);   // dummy write of the unmodified value
 			mem_write(op16, temp_out);
 			break;
 		case ADDR_ABSOLUTE_X:
-			if (rmw) mem_write(ADDRESS_ADD_X(op16), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) mem_write(ADDRESS_ADD_X(op16), rmw_orig);   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_X(op16), temp_out);
 			break;
 		case ADDR_ABSOLUTE_Y:
-			if (rmw) mem_write(ADDRESS_ADD_Y(op16), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) mem_write(ADDRESS_ADD_Y(op16), rmw_orig);   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_Y(op16), temp_out);
 			break;
 		case ADDR_INDIRECT_X:
-			if (rmw) mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), rmw_orig);   // dummy write of the unmodified value
 			mem_write(ADDRESS_ZERO_PAGE_WRAP(OPERAND_ADD_X(op8)), temp_out);
 			break;
 		case ADDR_INDIRECT_Y:
-			if (rmw) mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), rmw_orig);   // dummy write of the unmodified value
+			if (rmw && !cb) mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), rmw_orig);   // dummy write of the unmodified value
 			mem_write(ADDRESS_ADD_Y(ADDRESS_ZERO_PAGE_WRAP(op8)), temp_out);
 			break;
 		default:
