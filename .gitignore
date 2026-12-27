@@ -32,3 +32,6 @@ src/frame_dump.png
 src/ppu_trace.txt
 src/vram_debug.txt
 src/vram_log.txt
+
+# CMake build of the portable core (core/)
+build/
