@@ -13,6 +13,13 @@ void nrt_machine::run_ppu(int dots)
 {
     ppu_budget += dots;
     while (ppu_budget > 0) {
+        if (lifted) {                      // lifted mode: no instructions, only time
+            const int n = (ppu_budget + kDotsPerCpuCycle - 1) / kDotsPerCpuCycle;
+            const uint64_t before = cpu.cycle;
+            cpu.idle((uint32_t)n);
+            ppu_budget -= kDotsPerCpuCycle * (int)(cpu.cycle - before);
+            continue;
+        }
         // Interrupt entry is checked before every instruction (spec O-25, O-28).
         if (cpu.nmi_state) {
             // An NMI armed by a $2000 write is converted at the next boundary and taken at the one after.
@@ -47,20 +54,32 @@ void nrt_machine::scanline_counter_clock()
 
 void nrt_machine::run_frame()
 {
+    const int a = frame_part_a();
+    if (a == 0) return;
+    if (a == 1 && cpu.nmi())
+        ppu_budget -= kDotsPerCpuCycle * 7;   // the entry's 7 cycles come out of the vblank budget
+    frame_part_b();
+}
+
+int nrt_machine::frame_part_a()
+{
     // The first two frames after power-on or reset are "ppudead": no vblank flag and no NMI, so the program stays
     // in its vblank wait loop; the frame buffer holds the all-$80 power-up picture (spec O-4).
     if (ppudead > 0) {
         --ppudead;
         run_ppu(262 * 341);
         if (frame) memset(frame, 0x80, NRT_FRAME_BYTES);
-        return;
+        return 0;
     }
 
     run_ppu(341);                 // post-render line
     ppu.raise_vblank();
     run_ppu(12);                  // NMI timing window
-    if (ppu.nmi_enabled() && cpu.nmi())
-        ppu_budget -= kDotsPerCpuCycle * 7;   // the entry's 7 cycles come out of the vblank budget
+    return ppu.nmi_enabled() ? 1 : 2;
+}
+
+void nrt_machine::frame_part_b()
+{
     run_ppu(6808);                // rest of vblank: (262-242)*341 - 12
     ppu.end_vblank();
 
@@ -276,6 +295,28 @@ void nrt_debug_set_pc(nrt_machine *m, uint16_t pc)
 void nrt_call_bus_set(nrt_machine *m, const nrt_call_bus *bus) { m->cpu.cb = bus; }
 void nrt_set_bus_watch(nrt_machine *m, const nrt_bus_watch *watch) { m->cpu.bw = watch; }
 uint32_t nrt_nmi_count(const nrt_machine *m) { return m->cpu.nmi_count; }
+
+void nrt_lifted_begin(nrt_machine *m) { m->lifted = 1; }
+int  nrt_lifted_frame_a(nrt_machine *m) { return m->frame_part_a(); }
+void nrt_lifted_frame_b(nrt_machine *m) { m->frame_part_b(); }
+
+uint8_t nrt_lifted_read(nrt_machine *m, uint16_t addr)
+{
+    const uint64_t before = m->cpu.cycle;
+    m->cpu.pending_instruction_cycles = 0;   // the access happens now
+    m->cpu.data_bus = (uint8_t)(addr >> 8);  // as after an absolute-mode operand fetch (open-bus bits of $4016/$4017)
+    const uint8_t v = m->cpu.mem_read(addr);
+    m->ppu_budget -= kDotsPerCpuCycle * (int)(m->cpu.cycle - before);
+    return v;
+}
+
+void nrt_lifted_write(nrt_machine *m, uint16_t addr, uint8_t v)
+{
+    const uint64_t before = m->cpu.cycle;
+    m->cpu.pending_instruction_cycles = 0;
+    m->cpu.mem_write(addr, v);
+    m->ppu_budget -= kDotsPerCpuCycle * (int)(m->cpu.cycle - before);   // an OAM DMA takes its 513/514 cycles
+}
 nrt_cpu_regs *nrt_cpu(nrt_machine *m) { return &m->cpu; }
 int nrt_cpu_step(nrt_machine *m) { return m->cpu.step() ? 1 : 0; }
 

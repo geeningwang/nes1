@@ -430,6 +430,15 @@ void Cpu::mem_write(uint16_t addr, uint8_t val)
 		wram[addr - 0x6000] = val;
 }
 
+// Lifted mode: time passes without an instruction; the APU is advanced exactly as an instruction's base cost would.
+void Cpu::idle(uint32_t n)
+{
+	const uint64_t target = cycle + n;
+	const uint32_t stall = apu->advance((uint32_t)(target - apu_cycle), data_bus);
+	cycle = target + stall;
+	apu_cycle = target;
+}
+
 // Runs the instruction at rpc: the generated function for it when the code map has one, otherwise the interpreter.
 void Cpu::run_one()
 {

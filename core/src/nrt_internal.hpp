@@ -323,6 +323,7 @@ struct Cpu : nrt_cpu_regs {
     bool take_pending_nmi();
     bool irq_pending() const { return (apu->irq_line() || map->irq_line) && !(rpi & 0x04) && !jammed; }
     void irq();
+    void idle(uint32_t n);             // lifted mode: n cycles pass without an instruction (the APU runs)
 
     const nrt_call_bus* cb;            // call mode (nrt_call_bus_set): host bus, no dummy accesses; zeroed with the machine
     const nrt_bus_watch* bw;           // bus watch (nrt_set_bus_watch), or NULL
@@ -367,9 +368,12 @@ struct nrt_machine {
     int       ppudead;         // frames still to run without vblank after power-on or reset
     int       cur_scanline;    // visible line being emulated, or -1
     uint64_t  rom_hash;        // identity of the cart, checked when generated code is attached
+    int       lifted;          // lifted mode (nrt_lifted_begin): the CPU executes nothing, time still passes
 
     void run_ppu(int dots);
     void run_frame();
+    int  frame_part_a();       // post-render line, vblank, up to the NMI point (a ppudead frame runs whole): 0 = whole frame done, 1 = NMI enabled, 2 = NMI disabled
+    void frame_part_b();       // the rest of the frame after the NMI point
     bool counter_clock_wanted() const;
     void scanline_counter_clock();
 };

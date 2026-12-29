@@ -180,6 +180,18 @@ typedef struct nrt_bus_watch {
 } nrt_bus_watch;
 void nrt_set_bus_watch(nrt_machine *m, const nrt_bus_watch *watch);   /* NULL: no watch */
 uint32_t nrt_nmi_count(const nrt_machine *m);                          /* NMIs taken since power-on */
+/* Lifted mode (nesrecomp1's shared runtime, roadmap L2): the game's lifted C runs on the host instead of the CPU. The CPU
+ * executes nothing; time still passes in the frame scheduler (the APU keeps running), and the lifted code's hardware
+ * accesses go through the same bus as the CPU's, at the current machine time. A frame is split at the NMI point:
+ *   nrt_lifted_frame_a: post-render line and vblank up to the NMI point; returns 1 (NMI enabled: the host runs the game's
+ *     NMI handler now), 2 (NMI disabled) or 0 (a "ppudead" frame after power-on, run whole: no vblank, no frame_b);
+ *   nrt_lifted_frame_b: the rest of the frame; the picture is complete when it returns.
+ * The NMI itself is not taken: the host calls the lifted handler. */
+void    nrt_lifted_begin(nrt_machine *m);
+int     nrt_lifted_frame_a(nrt_machine *m);
+void    nrt_lifted_frame_b(nrt_machine *m);
+uint8_t nrt_lifted_read(nrt_machine *m, uint16_t addr);            /* $2000-$401F (and anything else the CPU could read) */
+void    nrt_lifted_write(nrt_machine *m, uint16_t addr, uint8_t v);
 nrt_cpu_regs *nrt_cpu(nrt_machine *m);                             /* registers, flags and the RAM pointer */
 int nrt_cpu_step(nrt_machine *m);                                  /* one instruction at rpc; 0 for an undefined opcode */
 void nrt_get_prg_view(const nrt_machine *m, uint8_t out[0x8000]);   /* CPU $8000-$FFFF as mapped right now */

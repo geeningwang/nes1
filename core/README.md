@@ -36,3 +36,21 @@ They use two additions to the C API: `nrt_call_bus_set` (call mode: the host ans
 `nrt_set_bus_watch` (observes the program's architectural RAM and hardware accesses without changing anything).
 
 The Win32 program in `src/` (the original nes1) keeps its own code for now; it can move onto this core later.
+
+## Lifted mode and the shared runtime (nesrecomp1 roadmap L2, decisions D10-D12)
+
+A lifted game is C written from a game's 6502 code (nesrecomp1); it keeps its RAM in its own `GameState g` and touches the
+hardware only through `nes_io_read/nes_io_write`, `wait_for_nmi()` and `nmi_handler()`. In **lifted mode** this core runs
+such a game: the CPU executes nothing, the lifted C runs on the host, and its hardware accesses go through the same bus at
+the current machine time (`nrt_lifted_*` in `include/nrt.h`).
+
+| Part | Files |
+|---|---|
+| lifted mode | `include/nrt.h` (`nrt_lifted_begin/frame_a/frame_b/read/write`), `src/nrt_machine.cpp` (the frame split at the NMI point) |
+| host: `nes_io_*`, `wait_for_nmi`, the frame loop | `lifted/nrt_lifted_host.h`, `lifted/nrt_lifted_host.cpp` |
+| players | `../platform/lifted/lifted_headless.cpp` (replay, digests, WAV), `lifted_sdl.cpp` (SDL2 window or, with Emscripten, a web page), `lifted_game.cmake` (builds a game) |
+
+Timing (D11): machine time passes only in `wait_for_nmi()` and in vblank polls (16 clear `$2002` reads in a row); every
+other access happens at the start of vblank. Screens a game draws with the NMI turned off take no time (D12), so the
+lifted game is identical to the original NMI by NMI, not yet frame by frame. nesrecomp1's `package` copies these files
+into a game's `lifted_c/runtime/` and writes the CMake project that includes `lifted_game.cmake`.

@@ -942,7 +942,7 @@ int main_record(int argc, char** argv)
 }  // namespace recmode
 
 // ---- trace mode --------------------------------------------------------------------------------------------------
-// `nes1-run trace <rom> --input FILE --frames N --out trace.bin [--scratch-top N]`: the whole-program trace nesrecomp1
+// `nes1-run trace <rom> --input FILE --frames N --out trace.bin [--scratch-top N] [--nmi-frames FILE] [--timed FILE]`: the whole-program trace nesrecomp1
 // replays its lifted program against (harness/trace_test.c): every hardware access of the program in order, plus a marker
 // at each NMI with a hash of RAM. Format: "TRC1", u32 event count, then 8-byte events: u8 kind (0 read, 1 write, 2 NMI),
 // u8 value, u16 address ($2000-$2007 canonical), u32 aux (FNV-1a of the page of an OAM DMA, or for an NMI the FNV-1a of
@@ -951,6 +951,9 @@ namespace tracemode {
 
 struct Tracer {
     FILE* f = nullptr;
+    FILE* timed = nullptr;     // --timed FILE: one text line per event with the CPU cycle and the frame (diagnostics)
+    FILE* nmi_frames = nullptr; // --nmi-frames FILE: the frame number of every NMI, one per line
+    int frame_no = 0;
     nrt_machine* m = nullptr;
     uint32_t total = 0, last_nmi = 0;
     unsigned scratch_top = 0x16;
@@ -968,7 +971,14 @@ struct Tracer {
 
     static void on_io(void* ctx, uint8_t kind, uint16_t addr, uint8_t value, uint32_t aux)
     {
-        static_cast<Tracer*>(ctx)->event(kind, value, addr, aux);
+        Tracer& t = *static_cast<Tracer*>(ctx);
+        t.event(kind, value, addr, aux);
+        if (t.timed) {
+            nrt_state st;
+            nrt_get_state(t.m, &st);
+            fprintf(t.timed, "%c %04X %02X %llu %d %d\n", kind ? 'w' : 'r', addr, value, (unsigned long long)st.cycles, t.frame_no,
+                    nrt_current_scanline(t.m));
+        }
     }
     static void on_ram(void*, uint8_t, uint16_t) {}
     static void on_instruction(void* ctx, nrt_machine* m)
@@ -982,6 +992,8 @@ struct Tracer {
         for (unsigned a = t.scratch_top; a < 0x800; ++a)
             if (a < 0x100 || a >= 0x200) h = (h ^ ram[a]) * 0x01000193u;
         t.event(2, 0, 0, h);
+        if (t.timed) fprintf(t.timed, "N 0000 00 0 %d -1\n", t.frame_no);
+        if (t.nmi_frames) fprintf(t.nmi_frames, "%d\n", t.frame_no);
     }
 };
 
@@ -997,6 +1009,8 @@ int main_trace(int argc, char** argv)
         else if (!strcmp(argv[i], "--out")) out = argv[i + 1];
         else if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--scratch-top")) t.scratch_top = (unsigned)strtoul(argv[i + 1], nullptr, 0);
+        else if (!strcmp(argv[i], "--nmi-frames")) { t.nmi_frames = fopen(argv[i + 1], "w"); if (!t.nmi_frames) { fprintf(stderr, "cannot write %s\n", argv[i + 1]); return 2; } }
+        else if (!strcmp(argv[i], "--timed")) { t.timed = fopen(argv[i + 1], "w"); if (!t.timed) { fprintf(stderr, "cannot write %s\n", argv[i + 1]); return 2; } }
         else { fprintf(stderr, "unknown option %s\n%s", argv[i], usage); return 2; }
     }
     if (input.empty() || out.empty() || frames < 1) { fputs(usage, stderr); return 2; }
@@ -1033,9 +1047,12 @@ int main_trace(int argc, char** argv)
         if (fr.commands & 1) nrt_soft_reset(m);
         const uint8_t bytes[4] = { (uint8_t)fr.pads, (uint8_t)(fr.pads >> 8), (uint8_t)(fr.pads >> 16), (uint8_t)(fr.pads >> 24) };
         nrt_set_pads(m, bytes);
+        t.frame_no = f;
         nrt_run_frame(m);
     }
     t.flush();
+    if (t.timed) fclose(t.timed);
+    if (t.nmi_frames) fclose(t.nmi_frames);
     fseek(t.f, 4, SEEK_SET);
     const uint8_t n[4] = { (uint8_t)t.total, (uint8_t)(t.total >> 8), (uint8_t)(t.total >> 16), (uint8_t)(t.total >> 24) };
     fwrite(n, 1, 4, t.f);
