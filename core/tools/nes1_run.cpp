@@ -336,7 +336,7 @@ int main_dump(int argc, char** argv)
 // (why it stopped). The rules are those of nesrecomp1's replay (vectors/fuzz.py): the routine starts with S=$F0 and a
 // return address of ret_addr-1 (an NMI frame for kind 2), it ends at ret_addr with S back at $F0, a tail unit ends when
 // control reaches another entry at call depth 0, the NMI is entered at an NMI wait loop (a spin of the unit) when
-// RAM[nmi_wait_addr] is nonzero, and it stops on: an address outside the code, a disallowed opcode, a hardware read
+// RAM[nmi_wait_addr] is nonzero (or, with bit 15 of nmi_wait_addr set, when it is 0: games whose NMI sets the variable), and it stops on: an address outside the code, a disallowed opcode, a hardware read
 // above $401F, a write above $401F, the host stopping a read, or max_steps.
 namespace callmode {
 
@@ -430,7 +430,7 @@ void run_call(Server& s, const Unit* u, const uint8_t regs[4], bool trace, const
         if (pc == s.ret && c->rsp == end_sp) break;
         if (u && !in_nmi) {
             if (kind == 1 && depth == 0 && bit(s.entries, pc) && !bit(u->body, pc)) { exit_pc = pc; break; }
-            if (bit(u->spins, pc) && c->ram_ptr[s.nmi_wait] != 0) {
+            if (bit(u->spins, pc) && ((c->ram_ptr[s.nmi_wait & 0x7FF] != 0) != ((s.nmi_wait & 0x8000) != 0))) {
                 push(s, (uint8_t)(pc >> 8)); push(s, (uint8_t)pc); push(s, (uint8_t)((c->rp | 0x20) & 0xEF));
                 c->rp |= 0x04;
                 c->rpc = pc = s.nmi_pc;
@@ -598,6 +598,7 @@ struct Recorder {
     uint8_t prev_op = 0;
     uint32_t prev_nmi = 0;
     uint64_t dropped_nmi = 0;            // calls an NMI interrupted outside a wait loop
+    uint64_t abandoned = 0;              // calls whose frame was unwound without their own return
 
     static bool bit(const std::vector<uint8_t>& b, uint16_t a) { return (b[a >> 3] >> (a & 7)) & 1; }
     static void set_bit(std::vector<uint8_t>& b, uint16_t a) { b[a >> 3] |= (uint8_t)(1 << (a & 7)); }
@@ -680,6 +681,13 @@ struct Recorder {
                     std::unique_ptr<Call> done = std::move(active[i]);
                     active.erase(active.begin() + (long)i);
                     end_call(std::move(done));
+                } else if (cl.kind != 1 && cl.in_nmi == in_nmi && (int8_t)(uint8_t)(c->rsp - cl.sp_after) >= 0) {
+                    // the stack is unwound to or past this call's frame without its own return (a routine that pops
+                    // its return address and jumps on, e.g. a dispatcher reading a pointer table placed after the JSR):
+                    // the call never returns as a call, so it is counted but not recorded
+                    stats[cl.fid].total++;
+                    ++abandoned;
+                    active.erase(active.begin() + (long)i);
                 } else ++i;
             }
         }
@@ -879,6 +887,9 @@ struct Recorder {
         fclose(f);
         printf("record: %zu vectors -> %s/vectors.bin (%u NMIs; %llu calls dropped: interrupted by an NMI)\n", records.size(),
                dir.c_str(), nrt_nmi_count(m), (unsigned long long)dropped_nmi);
+        if (abandoned)
+            printf("record: %llu calls not recorded: their stack frame was unwound without their own return\n",
+                   (unsigned long long)abandoned);
         return true;
     }
 };
